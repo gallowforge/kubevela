@@ -1,0 +1,55 @@
+name: proof
+on:
+  push:
+    branches: [proof-e2e-auth-cert-expiry]
+permissions:
+  contents: read
+jobs:
+  regen:
+    name: regen ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          openssl version
+          bash proof/regen/step2.sh "$RUNNER_TEMP/regen"
+          for f in ca.crt server.crt; do
+            echo "== $f"
+            openssl x509 -in "$RUNNER_TEMP/regen/certs/$f" -noout -subject -issuer -dates -ext subjectAltName,basicConstraints,keyUsage,extendedKeyUsage,subjectKeyIdentifier,authorityKeyIdentifier || true
+          done
+          openssl verify -CAfile "$RUNNER_TEMP/regen/certs/ca.crt" "$RUNNER_TEMP/regen/certs/server.crt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regen-${{ matrix.os }}
+          path: ${{ runner.temp }}/regen/certs
+          retention-days: 3
+  clock:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: move the clock and put it back
+        run: |
+          go version
+          go build -o "$RUNNER_TEMP/now" ./proof/now
+          date -u; "$RUNNER_TEMP/now"
+          real0=$(date -u +%s); up0=$(cut -d' ' -f1 /proc/uptime)
+          timedatectl status || true
+          systemctl list-units --type=service | grep -i -E 'chrony|timesync|ntp' || true
+          sudo timedatectl set-ntp false || true
+          sudo systemctl stop systemd-timesyncd chrony chronyd 2>/dev/null || true
+          sudo date -u -s "2027-05-20 12:00:00"
+          date -u; "$RUNNER_TEMP/now"
+          sleep 45
+          echo "after 45 s:"; date -u; "$RUNNER_TEMP/now"
+          up1=$(cut -d' ' -f1 /proc/uptime)
+          back=$(awk -v r="$real0" -v a="$up0" -v b="$up1" 'BEGIN{printf "%d", r + (b - a)}')
+          sudo date -u -s "@$back"
+          sudo timedatectl set-ntp true || true
+          echo "restored:"; date -u; "$RUNNER_TEMP/now"
+      - run: echo "a later step still runs"; date -u; curl -fsS -o /dev/null https://github.com && echo "https to github.com works"
