@@ -5,51 +5,179 @@ on:
 permissions:
   contents: read
 jobs:
-  regen:
-    name: regen ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+  # The project's own "Helmchart Auth" e2e specs (label helm-auth of ./test/e2e-helm-test) on a kind
+  # cluster, set up the way .github/actions/e2e-test does for suite core-helm-auth. The runner's clock is
+  # moved after the cluster is up, the chart is installed and every image the specs need is in the node.
+  e2e:
+    name: e2e ${{ matrix.files }} @ ${{ matrix.at }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
+        files: [present, replaced]
+        at: [now, "2027-05-18 12:00:00", "2027-05-20 12:00:00", "2027-12-01 12:00:00"]
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          openssl version
-          bash proof/regen/step2.sh "$RUNNER_TEMP/regen"
+
+      - name: Use the replaced certificate files
+        if: matrix.files == 'replaced'
+        run: cp proof/replaced/ca.crt proof/replaced/server.crt proof/replaced/server.key test/e2e-framework/testdata/auth/certs/
+
+      - name: Certificates under test
+        run: |
           for f in ca.crt server.crt; do
-            echo "== $f"
-            openssl x509 -in "$RUNNER_TEMP/regen/certs/$f" -noout -subject -issuer -dates -ext subjectAltName,basicConstraints,keyUsage,extendedKeyUsage,subjectKeyIdentifier,authorityKeyIdentifier || true
+            openssl x509 -in test/e2e-framework/testdata/auth/certs/$f -noout -subject -startdate -enddate -fingerprint -sha256
           done
-          openssl verify -CAfile "$RUNNER_TEMP/regen/certs/ca.crt" "$RUNNER_TEMP/regen/certs/server.crt"
-      - uses: actions/upload-artifact@v4
+          git status --short
+
+      - name: Setup KinD
+        uses: ./.github/actions/setup-kind-cluster
         with:
-          name: regen-${{ matrix.os }}
-          path: ${{ runner.temp }}/regen/certs
-          retention-days: 3
-  clock:
+          k8s-version: v1.37.0
+
+      - name: Setup Env
+        uses: ./.github/actions/env-setup
+        with:
+          cache-key: 'e2e'
+          install-ginkgo: 'true'
+
+      - name: Install the chart
+        run: |
+          make e2e-setup-core-minimal
+          helm test -n vela-system kubevela --timeout 5m
+
+      - name: Compile the suite and pull the images it needs, with the real clock
+        run: |
+          go build -o "$RUNNER_TEMP/now" ./proof/now
+          ginkgo build ./test/e2e-helm-test
+          for i in ghcr.io/helm/chartmuseum:v0.16.2 docker.io/library/nginx:1.27-alpine docker.io/library/registry:2.8.3 docker.io/library/alpine:3.18 ghcr.io/stefanprodan/podinfo:6.5.0; do
+            docker exec kind-control-plane crictl pull "$i"
+          done
+          docker exec kind-control-plane sh -c 'for c in /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/ca.crt /var/lib/kubelet/pki/kubelet-client-current.pem; do echo "$c: $(openssl x509 -in $c -noout -enddate 2>/dev/null || echo no openssl)"; done' || true
+          kubectl get pods -A
+
+      - name: Move the clock
+        if: matrix.at != 'now'
+        run: |
+          echo "before: $(date -u)"
+          proof/clock.sh move "${{ matrix.at }}"
+          echo "after:  $(date -u)"
+
+      - name: Run the Helmchart Auth specs
+        id: suite
+        run: |
+          set +e
+          export GOPROXY=off GOTOOLCHAIN=local
+          echo "runner:        $(date -u)"
+          "$RUNNER_TEMP/now"
+          echo "kind node:     $(docker exec kind-control-plane date -u)"
+          echo "vela-core pod: $(kubectl -n vela-system exec deploy/kubevela-vela-core -- date -u)"
+          kubectl get nodes
+          mkdir -p _artifacts/e2e
+          start=$(cut -d' ' -f1 /proc/uptime)
+          KUBEVELA_E2E_AUTH=1 ginkgo -v --procs=12 --timeout=1h --label-filter="helm-auth" \
+            --json-report="_artifacts/e2e/e2e-core-helm-auth-test.json" --junit-report="_artifacts/e2e/e2e-core-helm-auth-test.xml" \
+            ./test/e2e-helm-test/e2e-helm-test.test > "$RUNNER_TEMP/suite.log" 2>&1
+          code=$?
+          end=$(cut -d' ' -f1 /proc/uptime)
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "runner after:        $(date -u)"
+          echo "vela-core pod after: $(kubectl -n vela-system exec deploy/kubevela-vela-core -- date -u)"
+          kubectl -n vela-system logs deploy/kubevela-vela-core --tail=-1 2>/dev/null | grep -i x509 | head -5 > "$RUNNER_TEMP/x509.log"
+          kubectl -n vela-system logs deploy/kubevela-vela-core --tail=-1 > "$RUNNER_TEMP/vela-core.log" 2>&1
+          kubectl get pods -A > "$RUNNER_TEMP/pods.txt" 2>&1
+          echo "suite exit code: $code, seconds: $(awk -v a="$start" -v b="$end" 'BEGIN{printf "%d", b-a}')"
+          exit 0
+
+      - name: Put the clock back
+        if: always()
+        run: |
+          proof/clock.sh back
+          date -u
+
+      - name: Result
+        if: always()
+        run: |
+          echo "suite exit code: ${{ steps.suite.outputs.code }}"
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET, collections, os
+          p = "_artifacts/e2e/e2e-core-helm-auth-test.xml"
+          if os.path.exists(p):
+              c = collections.Counter(); failed = []
+              for tc in ET.parse(p).getroot().iter("testcase"):
+                  s = tc.get("status"); c[s] += 1
+                  if s not in ("passed", "skipped", "pending"):
+                      failed.append((s, tc.get("name")))
+              print("specs by status:", dict(c))
+              for s, n in failed: print("  %s: %s" % (s, n))
+          else:
+              print("no junit report")
+          PY
+          echo "--- x509 lines in the vela-core log (first 5)"; cat "$RUNNER_TEMP/x509.log" || true
+          echo "--- pods when the suite ended"; cat "$RUNNER_TEMP/pods.txt" || true
+          echo "--- end of the suite output"; tail -n 60 "$RUNNER_TEMP/suite.log" || true
+          cp "$RUNNER_TEMP/suite.log" "$RUNNER_TEMP/vela-core.log" "$RUNNER_TEMP/x509.log" "$RUNNER_TEMP/pods.txt" _artifacts/e2e/ || true
+          docker exec kind-control-plane crictl images > _artifacts/e2e/images.txt 2>&1 || true
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.files }}-${{ strategy.job-index }}
+          path: _artifacts/e2e/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Suite result decides the job
+        run: exit ${{ steps.suite.outputs.code }}
+
+  # Only the TLS part: a Go HTTPS server with server.crt and server.key, and a Go client that trusts ca.crt.
+  tls:
     runs-on: ubuntu-22.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: move the clock and put it back
+      - name: Fetch over HTTPS at each date, present files and replaced files
         run: |
           go version
           go build -o "$RUNNER_TEMP/now" ./proof/now
-          date -u; "$RUNNER_TEMP/now"
-          real0=$(date -u +%s); up0=$(cut -d' ' -f1 /proc/uptime)
-          timedatectl status || true
-          systemctl list-units --type=service | grep -i -E 'chrony|timesync|ntp' || true
-          sudo timedatectl set-ntp false || true
-          sudo systemctl stop systemd-timesyncd chrony chronyd 2>/dev/null || true
-          sudo date -u -s "2027-05-20 12:00:00"
-          date -u; "$RUNNER_TEMP/now"
-          sleep 45
-          echo "after 45 s:"; date -u; "$RUNNER_TEMP/now"
-          up1=$(cut -d' ' -f1 /proc/uptime)
-          back=$(awk -v r="$real0" -v a="$up0" -v b="$up1" 'BEGIN{printf "%d", r + (b - a)}')
-          sudo date -u -s "@$back"
-          sudo timedatectl set-ntp true || true
-          echo "restored:"; date -u; "$RUNNER_TEMP/now"
-      - run: echo "a later step still runs"; date -u; curl -fsS -o /dev/null https://github.com && echo "https to github.com works"
+          go build -o "$RUNNER_TEMP/tlscheck" ./proof/tlscheck
+          mkdir -p "$RUNNER_TEMP/t/present" "$RUNNER_TEMP/t/replaced"
+          cp test/e2e-framework/testdata/auth/certs/* "$RUNNER_TEMP/t/present/"
+          cp proof/replaced/* "$RUNNER_TEMP/t/replaced/"
+          for d in present replaced; do for f in ca.crt server.crt; do echo "$d/$f: $(openssl x509 -in "$RUNNER_TEMP/t/$d/$f" -noout -enddate)"; done; done
+          for at in now "2027-05-18 12:00:00" "2027-05-19 16:39:00" "2027-05-19 16:39:40" "2027-05-20 12:00:00" "2027-12-01 12:00:00" "2035-01-01 12:00:00" "2036-12-01 12:00:00" "2037-01-01 12:00:00"; do
+            [ "$at" = now ] || proof/clock.sh move "$at"
+            echo "== clock: $at"
+            "$RUNNER_TEMP/now"
+            for d in present replaced; do
+              for h in chartmuseum chartmuseum-bearer; do
+                "$RUNNER_TEMP/tlscheck" "$RUNNER_TEMP/t/$d" "$h.kubevela-auth-test.svc.cluster.local" || true
+              done
+            done
+          done
+          proof/clock.sh back
+          date -u
+      - name: Put the clock back
+        if: always()
+        run: proof/clock.sh back
+
+  # How long may a hosted runner's clock stay moved before the job is lost?
+  hold:
+    name: hold ${{ matrix.seconds }} s
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        seconds: [420, 900]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          proof/clock.sh move "2027-05-20 12:00:00"
+          date -u
+          for i in $(seq 1 $(( ${{ matrix.seconds }} / 30 ))); do sleep 30; echo "moved for $(( i * 30 )) s: $(date -u)"; done
+          proof/clock.sh back
+          date -u
+      - run: echo "a later step still runs"; date -u
